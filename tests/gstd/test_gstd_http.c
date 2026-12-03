@@ -1009,6 +1009,106 @@ GST_START_TEST (test_http_body_within_limit)
 }
 GST_END_TEST;
 
+/* How long each buffer is held, and so about how long the stop takes */
+#define TEST_SLOW_STOP_DESCRIPTION \
+    "fakesrc%20is-live%3Dtrue%20!%20identity%20sleep-time%3D3000000%20!%20fakesink"
+
+typedef struct
+{
+  guint status_code;
+  gint done;
+} SlowDeleteJob;
+
+static gpointer
+slow_delete_func (gpointer data)
+{
+  SlowDeleteJob *job = data;
+
+  g_free (http_request ("DELETE", "/pipelines?name=slow_stop", NULL,
+          &job->status_code, NULL));
+  g_atomic_int_set (&job->done, TRUE);
+  return NULL;
+}
+
+/*
+ * Test: the status and health endpoints answer while a pipeline that is
+ * slow to stop is being deleted. They run on the server thread, so a
+ * delete that held the pipeline list for the whole stop left the server
+ * answering nothing until the stop was over.
+ */
+GST_START_TEST (test_http_status_answers_during_slow_delete)
+{
+  GstdReturnCode ret;
+  SlowDeleteJob job = { 0, FALSE };
+  GThread *thread;
+  gchar *response;
+  guint status_code;
+  gint64 started;
+  gint64 took;
+
+  ret = gstd_ipc_start (GSTD_IPC (test_http), test_session);
+  fail_if (ret != GSTD_EOK);
+
+  g_usleep (100000);
+
+  response = http_request ("POST",
+      "/pipelines?name=slow_stop&description=" TEST_SLOW_STOP_DESCRIPTION,
+      NULL, &status_code, NULL);
+  fail_if (status_code != 200, "Create returned %u, expected 200",
+      status_code);
+  g_free (response);
+
+  response = http_request ("PUT", "/pipelines/slow_stop/state?name=playing",
+      NULL, &status_code, NULL);
+  fail_if (status_code != 200, "Play returned %u, expected 200", status_code);
+  g_free (response);
+
+  /* Let the first buffer into the element's sleep: a stop now waits for
+   * the rest of it, close to three seconds */
+  g_usleep (300000);
+  thread = g_thread_new ("slow-delete", slow_delete_func, &job);
+  g_usleep (300000);
+
+  /* More than two seconds of the stop are left. An answer that takes
+   * one has waited for it. */
+  started = g_get_monotonic_time ();
+  response = http_get ("/pipelines/status", &status_code);
+  took = g_get_monotonic_time () - started;
+  fail_if (status_code != 200, "Status returned %u, expected 200",
+      status_code);
+  fail_if (took > G_USEC_PER_SEC,
+      "The status request took %" G_GINT64_FORMAT " ms during the delete",
+      took / 1000);
+  fail_if (g_atomic_int_get (&job.done),
+      "The delete finished before the stop could have");
+  /* Still stopping, so still listed */
+  fail_if (strstr (response, "slow_stop") == NULL,
+      "The pipeline being deleted is not listed: %s", response);
+  g_free (response);
+
+  started = g_get_monotonic_time ();
+  response = http_get ("/health", &status_code);
+  took = g_get_monotonic_time () - started;
+  fail_if (status_code != 200, "Health returned %u, expected 200",
+      status_code);
+  fail_if (took > G_USEC_PER_SEC,
+      "The health request took %" G_GINT64_FORMAT " ms during the delete",
+      took / 1000);
+  g_free (response);
+
+  g_thread_join (thread);
+  fail_if (job.status_code != 200, "Delete returned %u, expected 200",
+      job.status_code);
+
+  response = http_get ("/pipelines/status", &status_code);
+  fail_if (status_code != 200, "Status returned %u, expected 200",
+      status_code);
+  fail_if (strstr (response, "slow_stop") != NULL,
+      "The deleted pipeline is still listed: %s", response);
+  g_free (response);
+}
+GST_END_TEST;
+
 /*
  * Test: with bearer auth enabled, only GET and HEAD on /health skip
  * authentication; every other method gets 405 and never the health body
@@ -1659,6 +1759,7 @@ gstd_http_suite (void)
   tcase_add_test (tc, test_http_fast_path_body_too_large);
   tcase_add_test (tc, test_http_declared_length_too_large);
   tcase_add_test (tc, test_http_body_within_limit);
+  tcase_add_test (tc, test_http_status_answers_during_slow_delete);
   tcase_add_test (tc, test_http_health_method_matrix);
   tcase_add_test (tc, test_http_empty_token_env_rejected);
   tcase_add_test (tc, test_http_empty_token_cli_rejected);

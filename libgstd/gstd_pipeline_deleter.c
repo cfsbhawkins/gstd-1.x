@@ -28,6 +28,7 @@
 
 #include "gstd_list.h"
 #include "gstd_object.h"
+#include "gstd_state.h"
 
 
 /* Gstd Core debugging category */
@@ -92,12 +93,15 @@ gstd_pipeline_deleter_delete (GstdIDeleter * iface, GstdObject * object)
   g_return_val_if_fail (iface, GSTD_NULL_ARGUMENT);
   g_return_val_if_fail (object, GSTD_NULL_ARGUMENT);
 
-  /* Stop the pipe if playing */
+  /* Stop the pipe if playing. A request that is already waiting to
+   * change its state must not start it again once it is deleted, so the
+   * state is closed rather than just set to NULL. If the stop fails the
+   * pipeline is not deleted, and its state stays open. */
   ret = gstd_object_read (object, "state", &state);
   if (ret)
     return ret;
 
-  ret = gstd_object_update (state, "NULL");
+  ret = gstd_state_close (GSTD_STATE (state), FALSE);
   g_object_unref (state);
   if (ret)
     return ret;

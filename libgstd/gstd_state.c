@@ -46,6 +46,10 @@ struct _GstdState
    * is stopped.
    */
   guint refcount;
+
+  /* Set once the pipeline has been stopped for good; no state change is
+   * accepted after it. Read and written under the target's state lock. */
+  gboolean closed;
 };
 
 struct _GstdStateClass
@@ -90,6 +94,9 @@ static GstdReturnCode
 gstd_state_to_string (GstdObject * obj, gchar ** outstring);
 static GstdReturnCode
 gstd_state_update (GstdObject * object, const gchar * sstate);
+static GstdReturnCode
+gstd_state_change (GstdState * self, GstState state, gboolean close,
+    gboolean force);
 static void gstd_state_dispose (GObject * obj);
 static void gstd_state_get_property (GObject *, guint, GValue *, GParamSpec *);
 static GstState gstd_state_read (GstdState * state);
@@ -146,6 +153,7 @@ gstd_state_init (GstdState * self)
   self->state = GST_STATE_NULL;
   self->target = NULL;
   self->refcount = 0;
+  self->closed = FALSE;
 }
 
 static GstdReturnCode
@@ -220,7 +228,6 @@ static GstdReturnCode
 gstd_state_update (GstdObject * object, const gchar * sstate)
 {
   GstdState *self;
-  GstStateChangeReturn gstret;
   GValue value = G_VALUE_INIT;
   GstState state;
 
@@ -239,12 +246,55 @@ gstd_state_update (GstdObject * object, const gchar * sstate)
   state = g_value_get_enum (&value);
   g_value_unset (&value);
 
+  return gstd_state_change (self, state, FALSE, FALSE);
+}
+
+GstdReturnCode
+gstd_state_close (GstdState * self, gboolean force)
+{
+  g_return_val_if_fail (GSTD_IS_STATE (self), GSTD_NULL_ARGUMENT);
+
+  return gstd_state_change (self, GST_STATE_NULL, TRUE, force);
+}
+
+/*
+ * Changes the state of the target. With @close, a change that succeeds
+ * is the last one: every later change is refused. With @force as well,
+ * so is one that fails.
+ *
+ * A request can hold this node without holding the pipeline, and a
+ * state change waits its turn on the target's state lock. Without the
+ * closed flag, a change that was waiting while the pipeline was stopped
+ * and deleted would then start a pipeline nothing lists any more. The
+ * flag is read and written under that same lock, so a change either
+ * runs before the final stop or is refused after it.
+ */
+static GstdReturnCode
+gstd_state_change (GstdState * self, GstState state, gboolean close,
+    gboolean force)
+{
+  GstStateChangeReturn gstret;
+
   GST_INFO_OBJECT (self, "Setting pipeline state to %s",
       gst_element_state_get_name (state));
 
   if (!self->target) {
     GST_ERROR_OBJECT (self, "Target pipeline is NULL, cannot change state");
     return GSTD_NULL_ARGUMENT;
+  }
+
+  /* Recursive: gst_element_set_state() takes it again */
+  GST_STATE_LOCK (self->target);
+
+  if (self->closed) {
+    GST_STATE_UNLOCK (self->target);
+    /* Closing twice is the delete followed by the pipeline's disposal */
+    if (close)
+      return GSTD_EOK;
+    /* An ordinary outcome of a state change racing a delete */
+    GST_WARNING_OBJECT (self, "The pipeline has been deleted, not setting "
+        "it to %s", gst_element_state_get_name (state));
+    return GSTD_NO_RESOURCE;
   }
 
   gstret = gst_element_set_state (self->target, state);
@@ -286,10 +336,16 @@ gstd_state_update (GstdObject * object, const gchar * sstate)
       g_printerr ("gstd: State change failed (no bus available)\n");
     }
 
+    if (close && force)
+      self->closed = TRUE;
+    GST_STATE_UNLOCK (self->target);
     return GSTD_STATE_ERROR;
   }
 
   self->state = state;
+  if (close)
+    self->closed = TRUE;
+  GST_STATE_UNLOCK (self->target);
 
   return GSTD_EOK;
 }

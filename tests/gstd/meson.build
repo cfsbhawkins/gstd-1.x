@@ -10,6 +10,7 @@ gstd_tests = [
   ['test_gstd_parser.c'],
   ['test_gstd_childproxy_property.c'],
   ['test_gstd_pipeline_limit.c'],
+  ['test_gstd_list_delete.c'],
   ['test_gstd_http.c'],
   ['test_gstd_shutdown.c'],
   ['test_gstd_util_clamp.c'],

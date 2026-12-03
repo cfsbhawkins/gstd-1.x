@@ -326,9 +326,11 @@ gstd_pipeline_dispose (GObject * object)
 
   GST_INFO_OBJECT (self, "Disposing %s pipeline", GSTD_OBJECT_NAME (self));
 
-  /* Stop the pipe if playing */
+  /* Stop the pipe if playing, and close its state whether or not the
+   * stop works: a request may still hold the state node after the
+   * pipeline itself is gone */
   if (self->state) {
-    gstd_object_update (GSTD_OBJECT (self->state), "NULL");
+    gstd_state_close (self->state, TRUE);
     g_object_unref (self->state);
     self->state = NULL;
   }
