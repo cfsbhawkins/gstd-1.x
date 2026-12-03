@@ -58,6 +58,50 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   at once.
 
 ### Fixed
+- **Deleting a pipeline no longer holds the pipeline list while it
+  stops** (`gstd_list.c`, `gstd_state.c`). `gstd_list_delete` ran the
+  deleter with the list's lock held. For a pipeline the deleter is a
+  state change to `NULL`, which takes as long as the slowest element and
+  waits behind a state change already running on that pipeline. Until it
+  returned, every lookup, create, and delete on the list waited too, and
+  so did `GET /pipelines/status`. That handler takes the same lock on the
+  server thread, so the first status request to arrive stopped the HTTP
+  server from answering anything, the health check included. One
+  pipeline that was slow to stop made the whole daemon look dead to
+  anything polling it. The deleter now runs without the lock. The
+  pipeline stays listed and readable until it has stopped, and is
+  unlinked and disposed of afterwards, disposal also outside the lock. A
+  failed delete still leaves the pipeline in place. Deletes of the same
+  pipeline are serialized: a second one waits for the first, then
+  reports the pipeline gone, or deletes it if the first failed. What a
+  client can now see while a delete is in progress:
+  - The pipeline's name is still taken and its slot still counts against
+    `max-children`. A create that reuses the name fails with "already
+    exists", and a create past the cap fails with the cap error, where
+    both used to wait for the list and then succeed.
+  - Requests addressed to the pipeline are still accepted; one that
+    changes its state waits for the stop and is then refused.
+    `pipeline_create_ref` with its name and description finds it and
+    counts a reference on a pipeline that is about to go, where it used
+    to wait and then create a new one.
+  - The locking of the refcounted commands is unchanged:
+    `pipeline_delete_ref` and `pipeline_create_ref` still take the
+    session lock, so they still wait for each other across a slow stop.
+- **A deleted pipeline can no longer be started again**
+  (`gstd_state.c`, `gstd_pipeline_deleter.c`, `gstd_pipeline.c`). A
+  request for `/pipelines/<name>/state` holds the state node and the
+  GStreamer pipeline behind it, not the daemon's pipeline object, and a
+  state change waits its turn on the pipeline's state lock. A change to
+  `PLAYING` that was waiting there while the pipeline was stopped and
+  deleted then ran, reported success, and left a playing pipeline that
+  nothing listed and nothing could stop until the daemon restarted. The
+  window used to be small unless another state change was already
+  running on the pipeline; running the stop outside the list lock would
+  have made it the whole stop every time. Deleting or disposing of a
+  pipeline now closes its state under the state lock, together with the
+  final change to `NULL`. A state change that arrives afterwards is
+  refused as "not found", `404` over HTTP. A pipeline whose stop fails
+  is not deleted and keeps an open state.
 - **HTTP requests are completed on the server thread** (`gstd_http.c`).
   A request that is not a fast path runs on a pool thread, and that thread
   used to read the request from the libsoup message, write the response

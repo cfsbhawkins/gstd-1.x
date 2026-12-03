@@ -71,6 +71,7 @@ static void gstd_list_get_property (GObject *, guint, GValue *, GParamSpec *);
 static void
 gstd_list_set_property (GObject *, guint, const GValue *, GParamSpec *);
 static void gstd_list_dispose (GObject *);
+static void gstd_list_finalize (GObject *);
 
 static void
 gstd_list_class_init (GstdListClass * klass)
@@ -83,6 +84,7 @@ gstd_list_class_init (GstdListClass * klass)
   object_class->set_property = gstd_list_set_property;
   object_class->get_property = gstd_list_get_property;
   object_class->dispose = gstd_list_dispose;
+  object_class->finalize = gstd_list_finalize;
 
   properties[PROP_COUNT] =
       g_param_spec_uint ("count",
@@ -133,6 +135,8 @@ gstd_list_init (GstdList * self)
   self->node_type = GSTD_LIST_DEFAULT_NODE_TYPE;
   self->max_children = GSTD_LIST_DEFAULT_MAX_CHILDREN;
   self->reserved = 0;
+  self->deleting = NULL;
+  g_cond_init (&self->delete_done);
 }
 
 static void
@@ -150,6 +154,20 @@ gstd_list_dispose (GObject * object)
   GST_OBJECT_UNLOCK (self);
 
   G_OBJECT_CLASS (gstd_list_parent_class)->dispose (object);
+}
+
+static void
+gstd_list_finalize (GObject * object)
+{
+  GstdList *self = GSTD_LIST (object);
+
+  /* Whoever calls a delete holds a reference to the list, so none is in
+   * flight here */
+  g_warn_if_fail (self->deleting == NULL);
+  g_list_free (self->deleting);
+  g_cond_clear (&self->delete_done);
+
+  G_OBJECT_CLASS (gstd_list_parent_class)->finalize (object);
 }
 
 static void
@@ -372,6 +390,18 @@ error:
 }
 
 
+/*
+ * Deletes a child. The deleter stops the child, which for a pipeline is
+ * a state change that takes as long as its slowest element, so it runs
+ * without the object lock: every other use of the list (lookups, the
+ * listing, creates, deletes of other children) carries on meanwhile.
+ *
+ * The child stays listed until the deleter has succeeded, with its name
+ * taken and its slot counted against max-children; a failed delete
+ * leaves it in place. Deletes of one child are serialized: a second one
+ * waits for the first and then finds the child gone, or still there if
+ * the first failed.
+ */
 static GstdReturnCode
 gstd_list_delete (GstdObject * object, const gchar * node)
 {
@@ -387,30 +417,51 @@ gstd_list_delete (GstdObject * object, const gchar * node)
 
   g_return_val_if_fail (object->deleter, GSTD_MISSING_INITIALIZATION);
 
-  /* Test if the resource to delete exists */
   GST_OBJECT_LOCK (self);
-  found = g_list_find_custom (self->list, node, gstd_list_find_node);
+  for (;;) {
+    /* Test if the resource to delete exists */
+    found = g_list_find_custom (self->list, node, gstd_list_find_node);
+    if (!found) {
+      GST_OBJECT_UNLOCK (self);
+      goto unexisting;
+    }
 
-  if (!found) {
-    GST_OBJECT_UNLOCK (self);
-    goto unexisting;
+    todelete = GSTD_OBJECT (found->data);
+    if (!g_list_find (self->deleting, todelete))
+      break;
+
+    /* Another delete is stopping this child; its outcome decides ours */
+    g_cond_wait (&self->delete_done, GST_OBJECT_GET_LOCK (self));
   }
 
-  todelete = GSTD_OBJECT (found->data);
-
-  GST_INFO_OBJECT (self, "Deleting %s from %s list", GSTD_OBJECT_NAME (self),
+  GST_INFO_OBJECT (self, "Deleting %s from %s list", node,
       GSTD_OBJECT_NAME (self));
 
-  ret = gstd_ideleter_delete (object->deleter, todelete);
-  if (ret) {
-    GST_OBJECT_UNLOCK (self);
-    return ret;
-  }
-
-  self->count--;
-
-  self->list = g_list_delete_link (self->list, found);
+  /* The pipeline deleter releases the list's reference when it succeeds,
+   * and the child is still listed at that point. This reference keeps it
+   * valid for the lookups that find it there until it is unlinked below. */
+  g_object_ref (todelete);
+  self->deleting = g_list_prepend (self->deleting, todelete);
   GST_OBJECT_UNLOCK (self);
+
+  ret = gstd_ideleter_delete (object->deleter, todelete);
+
+  GST_OBJECT_LOCK (self);
+  self->deleting = g_list_remove (self->deleting, todelete);
+  if (!ret) {
+    self->list = g_list_remove (self->list, todelete);
+    self->count--;
+  }
+  g_cond_broadcast (&self->delete_done);
+  GST_OBJECT_UNLOCK (self);
+
+  /* Usually the last reference: the child is disposed of here, outside
+   * the lock, because disposal can block as well. */
+  g_object_unref (todelete);
+
+  if (ret)
+    return ret;
+
   g_object_notify_by_pspec (G_OBJECT (self), count_pspec);
 
   return ret;

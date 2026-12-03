@@ -64,5 +64,21 @@ GstdReturnCode gstd_state_increment_refcount (GstdState * self);
  **/
 GstdReturnCode gstd_state_decrement_refcount (GstdState * self);
 
+/**
+ * Stop the pipeline for good: set it to NULL and refuse every state
+ * change after that. A change that was waiting for the pipeline's state
+ * lock while it was closed is refused with GSTD_NO_RESOURCE instead of
+ * starting a pipeline that has been deleted. Closing a closed state does
+ * nothing.
+ *
+ * \param self GstdState object
+ * \param force What to do if the stop fails. FALSE leaves the state
+ * open, for a pipeline that then stays where it is. TRUE closes it
+ * regardless, for a pipeline that is going away either way.
+ *
+ * \return GstdReturnCode
+ **/
+GstdReturnCode gstd_state_close (GstdState * self, gboolean force);
+
 G_END_DECLS
 #endif // __GSTD_STATE_H__

@@ -69,6 +69,13 @@ struct _GstdList
    * cannot all pay the construction cost before being rejected. Read and
    * written under the object lock. */
   guint reserved;
+
+  /* Children a delete is stopping. A delete runs its deleter without the
+   * object lock, with the child still listed, so a second delete of the
+   * same child waits on delete_done for the first to finish. Read and
+   * written under the object lock. */
+  GList *deleting;
+  GCond delete_done;
 };
 
 struct _GstdListClass
